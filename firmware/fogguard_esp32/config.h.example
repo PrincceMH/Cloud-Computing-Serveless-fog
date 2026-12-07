@@ -1,0 +1,26 @@
+// deploy.sh genera config.h automáticamente con las IP, la contraseña y el CA reales
+#pragma once
+
+// WiFi de 2,4 GHz; si la red bloquea el 8883, usa el hotspot del celular
+#define WIFI_SSID "mi-red-wifi"
+#define WIFI_PASS "mi-clave-wifi"
+
+// Elastic IP de cada nodo fog (salidas FogAIp y FogBIp)
+#define FOG_A_HOST "203.0.113.10"
+#define FOG_B_HOST "203.0.113.20"
+#define MQTT_PORT 8883
+#define MQTT_USER "estacion"
+#define MQTT_PASS "cambiar-por-la-clave-generada"
+
+// Identidad y ajustes de la estación
+#define STATION_ID "esp32-01"
+#define ZONA_LLAMA "valle"        // Zona del sensor de llama: "valle" o "altura"
+#define BUZZER_ACTIVO_BAJO 1      // 1 si el módulo suena con BAJO; si no para de sonar, invierte
+#define LLAMA_ACTIVA_BAJO 1       // 1 si la salida DO del sensor de llama es activa en BAJO
+
+// CA propia que firmó los certificados de los fog (secretos/ca.crt)
+static const char CA_CERT[] PROGMEM = R"EOF(
+-----BEGIN CERTIFICATE-----
+PEGA-AQUI-EL-CONTENIDO-DE-secretos/ca.crt
+-----END CERTIFICATE-----
+)EOF";

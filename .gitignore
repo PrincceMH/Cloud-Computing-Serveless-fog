@@ -1,0 +1,40 @@
+# Secretos y archivos generados por deploy.sh
+secretos/
+firmware/fogguard_esp32/config.h
+packaged.yaml
+cloud/capa_sklearn/construida/
+*.joblib
+fogguard.zip
+cloud/dashboard/config.js
+
+# Generados en los nodos fog (fog/arrancar.sh)
+fog/fog.env
+fog/certs/
+fog/mosquitto/passwd
+
+# Prueba local (scripts/probar_local.sh)
+fog/local/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv*/
+venv/
+*.db
+*.db-wal
+*.db-shm
+
+# Editores y sistema
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Fog local en la laptop (iniciar_fog.bat)
+fog_local/config/
+fog_local/datos/
+fog_local/venv/
+fogguard_fog_local.zip
+
+docs/

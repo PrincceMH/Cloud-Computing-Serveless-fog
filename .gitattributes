@@ -1,0 +1,8 @@
+# Los scripts y todo lo que corre en Linux (EC2, contenedores, Lambdas, CloudShell) van con LF,
+# aunque el repo se clone en Windows: un CRLF rompe bash ($'\r': command not found).
+* text=auto
+*.sh text eol=lf
+fog/** text eol=lf
+cloud/** text eol=lf
+*.png binary
+*.jpg binary

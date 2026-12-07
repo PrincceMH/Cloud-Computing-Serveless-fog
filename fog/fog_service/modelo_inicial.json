@@ -1,0 +1,12 @@
+{
+  "version": "v0",
+  "temp_critica": 50.0,
+  "subida_rapida_c": 5.0,
+  "ventana_subida_s": 60,
+  "helada": {"temp_max": 2.0, "hum_min": 80.0, "temp_critica": 0.0},
+  "isolation_forest": {
+    "version": "v0",
+    "origen": "v0 sintético (datos normales razonables): viene horneado en la imagen del fog",
+    "sklearn": "1.7.2"
+  }
+}

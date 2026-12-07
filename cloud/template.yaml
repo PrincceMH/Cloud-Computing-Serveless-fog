@@ -1,0 +1,1592 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  FogGuard: fog local en la laptop (ESP32 por WiFi) conectado a AWS IoT Core con certificado X.509;
+  S3, DynamoDB y Athena, alertas por SNS, API con Cognito, dashboard servido desde S3, reporte
+  diario con Google Gemini, reentrenamiento automático del SVM de tráfico con Step Functions y
+  comparación fog vs. nube. Las EC2 (fog-a, fog-b y pasarela) quedan como plan B, detenidas.
+  Pensado para AWS Academy Learner Lab: todo usa LabRole y no se crea ningún recurso AWS::IAM::*.
+
+# Se despliega con deploy.sh, que antes sube el código de las Lambdas con cloudformation package
+
+Parameters:
+  EmailAlertas:
+    Type: String
+    Description: Correo que recibe las alertas críticas, el reporte diario y los avisos de MLOps.
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    ConstraintDescription: Debe ser una dirección de correo válida.
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: vockey
+    Description: Par de claves para entrar por SSH a las EC2 (en Learner Lab, vockey).
+  SshCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Rango que puede entrar por SSH (22) y a la API de los fog (8080). Mejor tu IP/32.
+    AllowedPattern: "^(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}$"
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: AMI de Amazon Linux 2023 (x86_64), leída de SSM.
+  TipoInstancia:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t2.micro]
+    Description: Tipo de instancia de los fog y de la pasarela.
+  FrecuenciaReentreno:
+    Type: String
+    Default: rate(1 hour)
+    AllowedPattern: "^(rate\\(.+\\)|cron\\(.+\\))$"
+    Description: >-
+      Cada cuánto se reentrena el SVM de tráfico. Demo: rate(1 hour). Producción: rate(7 days).
+  MinVentanasReales:
+    Type: Number
+    Default: 360
+    MinValue: 12
+    Description: Ventanas reales de 5 s necesarias para entrenar (360 = 30 min de tráfico).
+  CrearEc2:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      true = conserva las EC2 del plan B (fog-a, fog-b y pasarela, detenidas por deploy.sh).
+      false = las elimina junto con sus Elastic IP; los things y certificados de IoT se mantienen.
+  GeminiModelo:
+    Type: String
+    Default: gemini-3.8-flash
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{2,63}$"
+    Description: >-
+      Modelo Flash de Google Gemini (nivel gratuito) que redacta el reporte diario. La API key
+      no va en la plantilla: se lee del parámetro SecureString /fogguard/gemini_api_key de SSM.
+      Si no hay key o Gemini falla, el reporte se arma con una plantilla.
+  CrearBudget:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Crea un AWS Budget mensual (en Learner Lab puede no estar permitido).
+  UsarCloudFront:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      false = el dashboard se sirve solo desde el endpoint HTTPS de S3 (Learner Lab niega
+      cloudfront:CreateOriginAccessControl). true = además crea una distribución de CloudFront,
+      sin OAC, con el bucket web público como origen (para cuentas que lo permitan).
+  ActivarXRay:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Trazas de X-Ray en las Lambdas y en Step Functions. Requiere que LabRole permita
+      xray:PutTraceSegments; deploy.sh lo detecta y lo activa solo si está permitido.
+  MedirLatenciaSns:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Suscribe la cola de lecturas al tema de alertas para medir cuánto tarda SNS en entregar
+      una alerta crítica desde que la detecta el fog.
+  UsarCapaSklearn:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Capa de Lambda con scikit-learn para entrenar y evaluar el SVM de tráfico. deploy.sh la
+      construye; si la cuenta no permite publicar capas, reintenta con false (MLOps queda sin
+      entrenamiento y lo avisa por correo).
+  CrearMonitorCw:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Dashboard de CloudWatch "FogGuard" y alarma "el fog dejó de reportar". deploy.sh reintenta
+      con false si la cuenta no permite crearlos.
+  LimiteBudgetUSD:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: Límite mensual del Budget, en USD.
+  ModoReglasIot:
+    Type: String
+    Default: directo
+    AllowedValues: [directo, lambda]
+    Description: >-
+      directo = las reglas de IoT escriben en S3 y SNS con LabRole. lambda = alternativa si
+      iot.amazonaws.com no puede asumir LabRole (una Lambda escribe en S3 y publica en SNS).
+
+Conditions:
+  CrearBudgetCond: !Equals [!Ref CrearBudget, "true"]
+  UsarCloudFrontCond: !Equals [!Ref UsarCloudFront, "true"]
+  XRayCond: !Equals [!Ref ActivarXRay, "true"]
+  MedirLatenciaSnsCond: !Equals [!Ref MedirLatenciaSns, "true"]
+  ReglasDirectas: !Equals [!Ref ModoReglasIot, directo]
+  ReglasConLambda: !Equals [!Ref ModoReglasIot, lambda]
+  UsarCapaSklearnCond: !Equals [!Ref UsarCapaSklearn, "true"]
+  CrearMonitorCwCond: !Equals [!Ref CrearMonitorCw, "true"]
+  CrearEc2Cond: !Equals [!Ref CrearEc2, "true"]
+  MetricasIotCond: !And [!Condition ReglasDirectas, !Condition CrearMonitorCwCond]
+
+Resources:
+  # Red: VPC con 2 subredes públicas, sin NAT Gateway
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: fogguard-vpc}]
+
+  PuertaInternet:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: fogguard-igw}]
+
+  PuertaInternetVpc:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref PuertaInternet
+
+  SubredA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: fogguard-publica-a}]
+
+  SubredB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: fogguard-publica-b}]
+
+  TablaRutas:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: fogguard-rutas-publicas}]
+
+  RutaInternet:
+    Type: AWS::EC2::Route
+    DependsOn: PuertaInternetVpc
+    Properties:
+      RouteTableId: !Ref TablaRutas
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref PuertaInternet
+
+  RutasSubredA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubredA
+      RouteTableId: !Ref TablaRutas
+
+  RutasSubredB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubredB
+      RouteTableId: !Ref TablaRutas
+
+  SgFog:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: FogGuard nodos fog - MQTT TLS publico, SSH y API 8080 restringidos
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8883, ToPort: 8883, CidrIp: 0.0.0.0/0, Description: MQTT TLS (ESP32 y simulador)}
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref SshCidr, Description: SSH}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: !Ref SshCidr, Description: API HTTP del fog}
+      Tags: [{Key: Name, Value: fogguard-sg-fog}]
+
+  SgFogPeer:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SgFog
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref SgFog
+      Description: Respaldo mutuo entre nodos fog (/health)
+
+  # Cambiar la descripción reemplazaría el SG y la EC2: se mantiene la original
+  SgIot:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: FogGuard simulador - solo trafico de salida
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: fogguard-sg-iot}]
+
+  # SSH a la pasarela para ver los logs del puente (EC2 Instance Connect o vockey)
+  SgIotSsh:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SgIot
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: !Ref SshCidr
+      Description: SSH a la pasarela HiveMQ
+
+  # Plan B: fog-a y fog-b con Elastic IP y la pasarela HiveMQ; solo existen con CrearEc2=true
+  PlantillaLanzamiento:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: CrearEc2Cond
+    Properties:
+      LaunchTemplateName: fogguard-lt
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref TipoInstancia
+        KeyName: !Ref KeyName
+        IamInstanceProfile:
+          Name: LabInstanceProfile
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2   # Los contenedores también llegan al IMDS
+          InstanceMetadataTags: enabled  # El UserData lee la etiqueta fogguard-nodo
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 12, VolumeType: gp3, DeleteOnTermination: true, Encrypted: true}
+        # UserData común: cada instancia sabe quién es por su etiqueta fogguard-nodo
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # FogGuard: Docker + compose v2 + servicio systemd. En cada arranque, el servicio
+              # espera a que deploy.sh suba fog/arrancar.sh al bucket de configuración y lo ejecuta.
+              set -uxo pipefail
+              reintentar() { for _ in 1 2 3 4 5 6 7 8 9 10; do "$@" && return 0; sleep 10; done; return 1; }
+              imds() {
+                local token
+                token=$(curl -fsS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300') &&
+                  curl -fsS -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1"
+              }
+              NODO=$(reintentar imds tags/instance/fogguard-nodo || true)
+              if [ -z "$NODO" ]; then   # sin etiqueta: se deduce de la IP privada fija
+                case "$(reintentar imds local-ipv4 || true)" in
+                  10.0.1.10) NODO=fog-a ;;
+                  10.0.2.10) NODO=fog-b ;;
+                  *) NODO=simulador ;;
+                esac
+              fi
+              case "$NODO" in
+                fog-a) ROL=fog; PEER_IP=10.0.2.10 ;;
+                fog-b) ROL=fog; PEER_IP=10.0.1.10 ;;
+                *)     ROL=simulador; NODO=simulador; PEER_IP= ;;
+              esac
+              mkdir -p /opt/fogguard
+              cat > /opt/fogguard/nodo.env <<EOF
+              ROL=$ROL
+              NODE_ID=$NODO
+              PEER_IP=$PEER_IP
+              FOG_A_HOST=${EipA}
+              FOG_B_HOST=${EipB}
+              CONFIG_BUCKET=${ConfigBucket}
+              MODELS_BUCKET=${ModelsBucket}
+              AWS_REGION=${AWS::Region}
+              EOF
+              reintentar dnf install -y docker
+              systemctl enable --now docker
+              usermod -aG docker ec2-user || true
+              PLUGINS=/usr/local/lib/docker/cli-plugins
+              mkdir -p $PLUGINS
+              reintentar curl -fsSL -o $PLUGINS/docker-compose \
+                https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-x86_64
+              reintentar curl -fsSL -o $PLUGINS/docker-buildx \
+                https://github.com/docker/buildx/releases/download/v0.17.1/buildx-v0.17.1.linux-amd64
+              chmod +x $PLUGINS/docker-compose $PLUGINS/docker-buildx
+              cat > /usr/local/bin/fogguard-arranque <<'EOF'
+              #!/bin/bash
+              # Espera a que exista s3://CONFIG_BUCKET/fog/arrancar.sh y lo ejecuta.
+              set -uo pipefail
+              . /opt/fogguard/nodo.env
+              export AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION"
+              until aws s3 cp "s3://$CONFIG_BUCKET/fog/arrancar.sh" /opt/fogguard/arrancar.sh --only-show-errors; do
+                echo "[ARRANQUE] esperando s3://$CONFIG_BUCKET/fog/arrancar.sh (¿ya corriste deploy.sh?)"
+                sleep 20
+              done
+              exec bash /opt/fogguard/arrancar.sh
+              EOF
+              chmod +x /usr/local/bin/fogguard-arranque
+              cat > /etc/systemd/system/fogguard.service <<'EOF'
+              [Unit]
+              Description=FogGuard: sincroniza desde S3 y levanta los contenedores
+              Wants=network-online.target
+              After=network-online.target docker.service
+              Requires=docker.service
+
+              [Service]
+              Type=oneshot
+              RemainAfterExit=yes
+              ExecStart=/usr/local/bin/fogguard-arranque
+              TimeoutStartSec=0
+              Restart=on-failure
+              RestartSec=30
+
+              [Install]
+              WantedBy=multi-user.target
+              EOF
+              systemctl daemon-reload
+              systemctl enable fogguard.service
+              systemctl start --no-block fogguard.service
+            - EipA: !Ref EipFogA
+              EipB: !Ref EipFogB
+              ConfigBucket: !Ref BucketConfig
+              ModelsBucket: !Ref BucketModelos
+
+  # Elastic IP sobre una interfaz creada antes que la EC2, para que arranque ya con su IP pública
+  EipFogA:
+    Type: AWS::EC2::EIP
+    Condition: CrearEc2Cond
+    DependsOn: PuertaInternetVpc
+    Properties:
+      Domain: vpc
+      Tags: [{Key: Name, Value: fogguard-fog-a}]
+
+  EipFogB:
+    Type: AWS::EC2::EIP
+    Condition: CrearEc2Cond
+    DependsOn: PuertaInternetVpc
+    Properties:
+      Domain: vpc
+      Tags: [{Key: Name, Value: fogguard-fog-b}]
+
+  InterfazFogA:
+    Type: AWS::EC2::NetworkInterface
+    Condition: CrearEc2Cond
+    Properties:
+      SubnetId: !Ref SubredA
+      PrivateIpAddress: 10.0.1.10
+      GroupSet: [!Ref SgFog]
+      Description: fogguard fog-a
+      Tags: [{Key: Name, Value: fogguard-fog-a}]
+
+  InterfazFogB:
+    Type: AWS::EC2::NetworkInterface
+    Condition: CrearEc2Cond
+    Properties:
+      SubnetId: !Ref SubredB
+      PrivateIpAddress: 10.0.2.10
+      GroupSet: [!Ref SgFog]
+      Description: fogguard fog-b
+      Tags: [{Key: Name, Value: fogguard-fog-b}]
+
+  AsociacionEipFogA:
+    Type: AWS::EC2::EIPAssociation
+    Condition: CrearEc2Cond
+    Properties:
+      AllocationId: !GetAtt EipFogA.AllocationId
+      NetworkInterfaceId: !Ref InterfazFogA
+
+  AsociacionEipFogB:
+    Type: AWS::EC2::EIPAssociation
+    Condition: CrearEc2Cond
+    Properties:
+      AllocationId: !GetAtt EipFogB.AllocationId
+      NetworkInterfaceId: !Ref InterfazFogB
+
+  FogA:
+    Type: AWS::EC2::Instance
+    Condition: CrearEc2Cond
+    DependsOn: [AsociacionEipFogA, RutaInternet, RutasSubredA]
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref PlantillaLanzamiento
+        Version: !GetAtt PlantillaLanzamiento.LatestVersionNumber
+      NetworkInterfaces:
+        - {DeviceIndex: "0", NetworkInterfaceId: !Ref InterfazFogA}
+      Tags: [{Key: Name, Value: fogguard-fog-a}, {Key: fogguard-nodo, Value: fog-a}]
+
+  FogB:
+    Type: AWS::EC2::Instance
+    Condition: CrearEc2Cond
+    DependsOn: [AsociacionEipFogB, RutaInternet, RutasSubredB]
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref PlantillaLanzamiento
+        Version: !GetAtt PlantillaLanzamiento.LatestVersionNumber
+      NetworkInterfaces:
+        - {DeviceIndex: "0", NetworkInterfaceId: !Ref InterfazFogB}
+      Tags: [{Key: Name, Value: fogguard-fog-b}, {Key: fogguard-nodo, Value: fog-b}]
+
+  Simulador:
+    Type: AWS::EC2::Instance
+    Condition: CrearEc2Cond
+    DependsOn: [RutaInternet, RutasSubredA]
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref PlantillaLanzamiento
+        Version: !GetAtt PlantillaLanzamiento.LatestVersionNumber
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref SubredA
+          PrivateIpAddress: 10.0.1.20
+          GroupSet: [!Ref SgIot]
+          AssociatePublicIpAddress: true
+      # Pasarela HiveMQ; la etiqueta fogguard-nodo sigue en simulador para no cambiar el UserData
+      Tags: [{Key: Name, Value: fogguard-pasarela}, {Key: fogguard-nodo, Value: simulador}]
+
+  # Buckets
+  BucketDatos:
+    Type: AWS::S3::Bucket
+    DependsOn: PoliticaColaLecturas
+    Properties:
+      BucketName: !Sub fogguard-datos-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      LifecycleConfiguration:
+        Rules:
+          - Id: borrar-resultados-athena
+            Status: Enabled
+            Prefix: athena-resultados/
+            ExpirationInDays: 7
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt ColaLecturas.Arn
+            Filter: {S3Key: {Rules: [{Name: prefix, Value: resumenes/}]}}
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt ColaLecturas.Arn
+            Filter: {S3Key: {Rules: [{Name: prefix, Value: eventos/}]}}
+
+  # Versionado para poder volver a cualquier modelo anterior
+  BucketModelos:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub fogguard-modelos-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      VersioningConfiguration:
+        Status: Enabled
+
+  BucketConfig:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub fogguard-config-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+
+  # Único bucket público: solo GetObject por HTTPS, sin listar y con las ACL bloqueadas
+  BucketWeb:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub fogguard-web-${AWS::AccountId}
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      PublicAccessBlockConfiguration:
+        {BlockPublicAcls: true, BlockPublicPolicy: false, IgnorePublicAcls: true, RestrictPublicBuckets: false}
+
+  PoliticaBucketWeb:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BucketWeb
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: LecturaPublicaDelDashboard
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub arn:aws:s3:::${BucketWeb}/*
+          - Sid: SoloHttps
+            Effect: Deny
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub arn:aws:s3:::${BucketWeb}/*
+            Condition: {Bool: {aws:SecureTransport: "false"}}
+
+  # Mensajería: SNS para alertas y SQS con DLQ para lo que llega a S3
+  TemaAlertas:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: fogguard-alertas
+      DisplayName: FogGuard
+
+  SuscripcionCorreo:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref TemaAlertas
+      Protocol: email
+      Endpoint: !Ref EmailAlertas
+
+  # Guarda los mensajes que fallan 3 veces para revisarlos sin perderlos
+  ColaLecturasDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: fogguard-lecturas-dlq
+      MessageRetentionPeriod: 1209600
+
+  # Cola intermedia: desacopla S3 de la Lambda y reintenta ante fallos
+  ColaLecturas:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: fogguard-lecturas
+      VisibilityTimeout: 120
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ColaLecturasDlq.Arn
+        maxReceiveCount: 3
+
+  # SourceArn como texto para evitar la dependencia circular bucket → cola → bucket
+  PoliticaColaLecturas:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref ColaLecturas]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: S3EnviaEventos
+            Effect: Allow
+            Principal: {Service: s3.amazonaws.com}
+            Action: sqs:SendMessage
+            Resource: !GetAtt ColaLecturas.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub arn:aws:s3:::fogguard-datos-${AWS::AccountId}
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - !If
+            - MedirLatenciaSnsCond
+            - Sid: SnsEnviaAlertas
+              Effect: Allow
+              Principal: {Service: sns.amazonaws.com}
+              Action: sqs:SendMessage
+              Resource: !GetAtt ColaLecturas.Arn
+              Condition:
+                ArnEquals:
+                  aws:SourceArn: !Ref TemaAlertas
+            - !Ref AWS::NoValue
+
+  # Copia de las alertas críticas en la cola: procesa_lecturas mide la latencia de SNS
+  SuscripcionLatenciaSns:
+    Type: AWS::SNS::Subscription
+    Condition: MedirLatenciaSnsCond
+    DependsOn: PoliticaColaLecturas
+    Properties:
+      TopicArn: !Ref TemaAlertas
+      Protocol: sqs
+      Endpoint: !GetAtt ColaLecturas.Arn
+      FilterPolicyScope: MessageBody
+      FilterPolicy: {nivel: [critica]}
+
+  # Datos: DynamoDB con TTL de 30 días, Glue con partition projection y Athena
+  TablaHistorial:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: fogguard-historial
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      TimeToLiveSpecification:
+        AttributeName: expira
+        Enabled: true
+
+  BaseGlue:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: fogguard_db
+        Description: Resúmenes y eventos de FogGuard (JSON en el bucket de datos)
+
+  # Partition projection sobre dt: Athena no necesita crawler
+  TablaGlueResumenes:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref BaseGlue
+      TableInput:
+        Name: resumenes
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: json
+          projection.enabled: "true"
+          projection.dt.type: date
+          projection.dt.format: yyyy-MM-dd
+          projection.dt.range: 2025-01-01,NOW
+          projection.dt.interval: "1"
+          projection.dt.interval.unit: DAYS
+          storage.location.template: !Sub s3://${BucketDatos}/resumenes/dt=${!dt}/
+        PartitionKeys:
+          - {Name: dt, Type: string}
+        StorageDescriptor:
+          Location: !Sub s3://${BucketDatos}/resumenes/
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
+            Parameters: {ignore.malformed.json: "true"}
+          Columns:
+            - {Name: nodo, Type: string}
+            - {Name: zona, Type: string}
+            - {Name: ts, Type: string}
+            - {Name: n, Type: int}
+            - {Name: temp_avg, Type: double}
+            - {Name: temp_min, Type: double}
+            - {Name: temp_max, Type: double}
+            - {Name: hum_avg, Type: double}
+            - {Name: hum_min, Type: double}
+            - {Name: hum_max, Type: double}
+            - {Name: llama_max, Type: int}
+            - {Name: estaciones, Type: string}
+            - {Name: peer_ok, Type: boolean}
+            - {Name: modelo_version, Type: string}
+            - {Name: muestras, Type: "array<array<double>>"}
+
+  TablaGlueEventos:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref BaseGlue
+      TableInput:
+        Name: eventos
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: json
+          projection.enabled: "true"
+          projection.dt.type: date
+          projection.dt.format: yyyy-MM-dd
+          projection.dt.range: 2025-01-01,NOW
+          projection.dt.interval: "1"
+          projection.dt.interval.unit: DAYS
+          storage.location.template: !Sub s3://${BucketDatos}/eventos/dt=${!dt}/
+        PartitionKeys:
+          - {Name: dt, Type: string}
+        StorageDescriptor:
+          Location: !Sub s3://${BucketDatos}/eventos/
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
+            Parameters: {ignore.malformed.json: "true"}
+          Columns:
+            - {Name: nodo, Type: string}
+            - {Name: zona, Type: string}
+            - {Name: ts, Type: string}
+            - {Name: tipo, Type: string}
+            - {Name: nivel, Type: string}
+            - {Name: mensaje, Type: string}
+            - {Name: valor, Type: double}
+            - {Name: estacion, Type: string}
+            - {Name: modelo_version, Type: string}
+            - {Name: puntaje, Type: double}
+            - {Name: grupo, Type: string}
+            - {Name: simulacion, Type: string}
+
+  GrupoAthena:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: fogguard-wg
+      Description: Consultas de FogGuard (histórico y MLOps)
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        BytesScannedCutoffPerQuery: 1073741824
+        ResultConfiguration:
+          OutputLocation: !Sub s3://${BucketDatos}/athena-resultados/
+
+  # AWS IoT Core: things, política y reglas
+  ThingFogA:
+    Type: AWS::IoT::Thing
+    Properties:
+      ThingName: fog-a
+
+  ThingFogB:
+    Type: AWS::IoT::Thing
+    Properties:
+      ThingName: fog-b
+
+  PoliticaIotFog:
+    Type: AWS::IoT::Policy
+    Properties:
+      PolicyName: fogguard-fog-policy
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: iot:Connect
+            Resource: !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:client/fog-*
+          - Effect: Allow
+            Action: [iot:Publish, iot:Receive]
+            Resource:
+              - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/fogguard/*
+              - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topic/$aws/things/fog-*/shadow/*
+          - Effect: Allow
+            Action: iot:Subscribe
+            Resource:
+              - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topicfilter/fogguard/*
+              - !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:topicfilter/$aws/things/fog-*/shadow/*
+
+  # Modo directo: S3 y SNS con LabRole; modo lambda: IngestaIot, que solo pide permiso de invocación
+  ReglaResumenes:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: fogguard_resumenes
+      TopicRulePayload:
+        AwsIotSqlVersion: "2016-03-23"
+        Description: Resúmenes de los fog → S3 resumenes/
+        RuleDisabled: false
+        Sql: !If
+          - ReglasDirectas
+          - SELECT * FROM 'fogguard/+/resumen'
+          - SELECT *, topic() AS fogguard_topico, 'resumenes' AS fogguard_destino FROM 'fogguard/+/resumen'
+        Actions: !If
+          - ReglasDirectas
+          - - S3:
+                BucketName: !Ref BucketDatos
+                Key: 'resumenes/dt=${parse_time("yyyy-MM-dd", timestamp(), "UTC")}/${topic(2)}-${newuuid()}.json'
+                RoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+          - - Lambda:
+                FunctionArn: !GetAtt IngestaIot.Arn
+
+  ReglaEventos:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: fogguard_eventos
+      TopicRulePayload:
+        AwsIotSqlVersion: "2016-03-23"
+        Description: Eventos de alerta de los fog → S3 eventos/
+        RuleDisabled: false
+        Sql: !If
+          - ReglasDirectas
+          - SELECT * FROM 'fogguard/+/eventos'
+          - SELECT *, topic() AS fogguard_topico, 'eventos' AS fogguard_destino FROM 'fogguard/+/eventos'
+        Actions: !If
+          - ReglasDirectas
+          - - S3:
+                BucketName: !Ref BucketDatos
+                Key: 'eventos/dt=${parse_time("yyyy-MM-dd", timestamp(), "UTC")}/${topic(2)}-${newuuid()}.json'
+                RoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+          - - Lambda:
+                FunctionArn: !GetAtt IngestaIot.Arn
+
+  # Respuestas de los fog a las órdenes del panel Demo: van directo a DynamoDB como item DEMO
+  ReglaRespuestas:
+    Type: AWS::IoT::TopicRule
+    Condition: ReglasDirectas
+    Properties:
+      RuleName: fogguard_respuestas
+      TopicRulePayload:
+        AwsIotSqlVersion: "2016-03-23"
+        Description: Respuestas de los fog a las órdenes del dashboard → DynamoDB (pk DEMO)
+        RuleDisabled: false
+        Sql: SELECT * FROM 'fogguard/+/respuestas' WHERE pk = 'DEMO'
+        Actions:
+          - DynamoDBv2:
+              PutItem: {TableName: !Ref TablaHistorial}
+              RoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+
+  # Solo las alertas críticas llegan al correo
+  ReglaCriticas:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: fogguard_alertas_criticas
+      TopicRulePayload:
+        AwsIotSqlVersion: "2016-03-23"
+        Description: Eventos críticos → SNS (correo)
+        RuleDisabled: false
+        Sql: !If
+          - ReglasDirectas
+          - SELECT * FROM 'fogguard/+/eventos' WHERE nivel = 'critica'
+          - SELECT *, topic() AS fogguard_topico, 'sns' AS fogguard_destino FROM 'fogguard/+/eventos' WHERE nivel = 'critica'
+        Actions: !If
+          - ReglasDirectas
+          - - Sns:
+                TargetArn: !Ref TemaAlertas
+                MessageFormat: RAW
+                RoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+          - - Lambda:
+                FunctionArn: !GetAtt IngestaIot.Arn
+
+  # Ventanas de tráfico del broker local (features del SVM) → S3 trafico/, datos del reentreno
+  ReglaTrafico:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: fogguard_trafico
+      TopicRulePayload:
+        AwsIotSqlVersion: "2016-03-23"
+        Description: Ventanas de tráfico del fog local → S3 trafico/ (entrenamiento del SVM)
+        RuleDisabled: false
+        Sql: !If
+          - ReglasDirectas
+          - SELECT * FROM 'fogguard/+/trafico'
+          - SELECT *, topic() AS fogguard_topico, 'trafico' AS fogguard_destino FROM 'fogguard/+/trafico'
+        Actions: !If
+          - ReglasDirectas
+          - - S3:
+                BucketName: !Ref BucketDatos
+                Key: 'trafico/dt=${parse_time("yyyy-MM-dd", timestamp(), "UTC")}/${topic(2)}-${newuuid()}.json'
+                RoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+          - - Lambda:
+                FunctionArn: !GetAtt IngestaIot.Arn
+
+  # Latido y métricas del fog: la laptop no tiene credenciales de AWS, IoT Core las pasa a CloudWatch
+  ReglaMetricas:
+    Type: AWS::IoT::TopicRule
+    Condition: MetricasIotCond
+    Properties:
+      RuleName: fogguard_metricas
+      TopicRulePayload:
+        AwsIotSqlVersion: "2016-03-23"
+        Description: Métricas del fog cada minuto → CloudWatch (namespace FogGuard)
+        RuleDisabled: false
+        Sql: SELECT * FROM 'fogguard/+/metricas'
+        Actions:
+          - CloudwatchMetric: {MetricNamespace: FogGuard, MetricName: Heartbeat, MetricUnit: Count, MetricValue: "${Heartbeat}", RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"}
+          - CloudwatchMetric: {MetricNamespace: FogGuard, MetricName: MensajesPorMinuto, MetricUnit: Count, MetricValue: "${MensajesPorMinuto}", RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"}
+          - CloudwatchMetric: {MetricNamespace: FogGuard, MetricName: DatosValidosPct, MetricUnit: Percent, MetricValue: "${DatosValidosPct}", RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"}
+          - CloudwatchMetric: {MetricNamespace: FogGuard, MetricName: LatenciaAlertaLocalMs, MetricUnit: Milliseconds, MetricValue: "${LatenciaAlertaLocalMs}", RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"}
+          - CloudwatchMetric: {MetricNamespace: FogGuard, MetricName: CpuPct, MetricUnit: Percent, MetricValue: "${CpuPct}", RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"}
+          - CloudwatchMetric: {MetricNamespace: FogGuard, MetricName: RamPct, MetricUnit: Percent, MetricValue: "${RamPct}", RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"}
+          - CloudwatchMetric: {MetricNamespace: FogGuard, MetricName: ColaBuffer, MetricUnit: Count, MetricValue: "${ColaBuffer}", RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"}
+          - CloudwatchMetric: {MetricNamespace: FogGuard, MetricName: TraficoAnomalo, MetricUnit: Count, MetricValue: "${TraficoAnomalo}", RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"}
+          - CloudwatchMetric: {MetricNamespace: FogGuard, MetricName: LatenciaEsp32Ms, MetricUnit: Milliseconds, MetricValue: "${LatenciaEsp32Ms}", RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"}
+          - CloudwatchMetric: {MetricNamespace: FogGuard, MetricName: LatenciaNubeMs, MetricUnit: Milliseconds, MetricValue: "${LatenciaNubeMs}", RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/LabRole"}
+
+  # Comparación fog vs. nube: la solicitud lleva la marca de tiempo de llegada a IoT Core
+  ReglaDecision:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: fogguard_decision
+      TopicRulePayload:
+        AwsIotSqlVersion: "2016-03-23"
+        Description: Lecturas de muestra del fog → Lambda fogguard-decision-nube (camino por la nube)
+        RuleDisabled: false
+        Sql: SELECT *, timestamp() AS t_iot_recibe FROM 'fogguard/+/decision/solicitud'
+        Actions:
+          - Lambda:
+              FunctionArn: !GetAtt DecisionNube.Arn
+
+  PermisoIotDecision:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref DecisionNube
+      Action: lambda:InvokeFunction
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:rule/fogguard_decision
+
+  DecisionNube:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fogguard-decision-nube
+      Description: Mismas reglas de actuadores que el fog, para medir el camino por la nube
+      Runtime: python3.12
+      Handler: app.handler
+      Code: lambdas/decision_nube/
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 10
+      MemorySize: 256
+      TracingConfig: {Mode: !If [XRayCond, Active, PassThrough]}
+
+  IngestaIot:
+    Type: AWS::Lambda::Function
+    Condition: ReglasConLambda
+    Properties:
+      FunctionName: fogguard-ingesta-iot
+      Description: Alternativa a las acciones S3/SNS de las reglas de IoT (modo lambda)
+      Runtime: python3.12
+      Handler: app.handler
+      Code: lambdas/ingesta_iot/
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 15
+      MemorySize: 128
+      TracingConfig: {Mode: !If [XRayCond, Active, PassThrough]}
+      Environment:
+        Variables:
+          DATA_BUCKET: !Ref BucketDatos
+          TOPIC_ARN: !Ref TemaAlertas
+
+  PermisoIotIngesta:
+    Type: AWS::Lambda::Permission
+    Condition: ReglasConLambda
+    Properties:
+      FunctionName: !Ref IngestaIot
+      Action: lambda:InvokeFunction
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:aws:iot:${AWS::Region}:${AWS::AccountId}:rule/fogguard_*
+
+  # Lambdas
+  ProcesaLecturas:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fogguard-procesa-lecturas
+      Description: S3 (vía SQS) → DynamoDB fogguard-historial
+      Runtime: python3.12
+      Handler: app.handler
+      Code: lambdas/procesa_lecturas/
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 60
+      MemorySize: 256
+      TracingConfig: {Mode: !If [XRayCond, Active, PassThrough]}
+      Environment:
+        Variables:
+          TABLA: !Ref TablaHistorial
+          DIAS_TTL: "30"
+
+  OrigenSqsProcesa:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt ColaLecturas.Arn
+      FunctionName: !Ref ProcesaLecturas
+      Enabled: true
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 5
+      FunctionResponseTypes: [ReportBatchItemFailures]
+
+  FuncionApi:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fogguard-api
+      Description: API del dashboard (DynamoDB y Athena)
+      Runtime: python3.12
+      Handler: app.handler
+      Code: lambdas/api/
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 29
+      MemorySize: 256
+      TracingConfig: {Mode: !If [XRayCond, Active, PassThrough]}
+      Environment:
+        Variables:
+          TABLA: !Ref TablaHistorial
+          ATHENA_WG: !Ref GrupoAthena
+          GLUE_DB: !Ref BaseGlue
+          # Recursos que GET /metricas consulta en CloudWatch
+          API_ID: !Ref Api
+          FUNCIONES: >-
+            fogguard-procesa-lecturas,fogguard-api,fogguard-reporte-diario,fogguard-decision-nube,fogguard-mlops-entrenar,fogguard-mlops-evaluar,fogguard-mlops-desplegar,fogguard-mlops-avisar
+          COLAS: !Sub "${ColaLecturas.QueueName},${ColaLecturasDlq.QueueName}"
+          INSTANCIAS: !If [CrearEc2Cond, !Sub "fog-a=${FogA},fog-b=${FogB},pasarela=${Simulador}", ""]
+          REGLAS_IOT: fogguard_resumenes,fogguard_eventos,fogguard_alertas_criticas,fogguard_respuestas,fogguard_trafico,fogguard_metricas,fogguard_decision
+          NODOS_FOG: fog-a
+          ALARMAS: >-
+            fogguard-fog-sin-reportar,fogguard-dlq-con-mensajes,fogguard-procesa-lecturas-errores
+          # Panel Demo y autorreparación del mapeo SQS
+          MAPEO_SQS: !Ref OrigenSqsProcesa
+          MAQUINA_MLOPS: !Ref MaquinaMlops
+          FUNCION_REPORTE: !Ref ReporteDiario
+
+  ReporteDiario:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fogguard-reporte-diario
+      Description: Reporte diario (Gemini o plantilla) → SNS
+      Runtime: python3.12
+      Handler: app.handler
+      Code: lambdas/reporte_diario/
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 120   # Dos intentos de 30 s con Gemini y, si fallan, la plantilla
+      MemorySize: 256
+      TracingConfig: {Mode: !If [XRayCond, Active, PassThrough]}
+      Environment:
+        Variables:
+          TABLA: !Ref TablaHistorial
+          TOPIC_ARN: !Ref TemaAlertas
+          GEMINI_MODELO: !Ref GeminiModelo
+          GEMINI_PARAM: /fogguard/gemini_api_key   # SecureString creado por deploy.sh
+
+  # scikit-learn, numpy, scipy y joblib (versiones fijadas iguales a las del fog); la arma deploy.sh
+  CapaSklearn:
+    Type: AWS::Lambda::LayerVersion
+    Condition: UsarCapaSklearnCond
+    Properties:
+      LayerName: fogguard-sklearn
+      Description: scikit-learn 1.7.2 para el SVM de tráfico (misma versión que la laptop)
+      Content: capa_sklearn/construida/
+      CompatibleRuntimes: [python3.12]
+      CompatibleArchitectures: [x86_64]
+
+  # MLOps: una Lambda por etapa de fogguard-mlops, cada una con su copia de mlops_comun.py
+  MlopsEntrenar:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fogguard-mlops-entrenar
+      Description: "MLOps 1/4: entrena el SVM con las ventanas reales de S3 trafico/ y ataques sintéticos"
+      Runtime: python3.12
+      Handler: app.handler
+      Code: lambdas/mlops_entrenar/
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 300
+      MemorySize: 1024
+      Layers: !If [UsarCapaSklearnCond, [!Ref CapaSklearn], !Ref AWS::NoValue]
+      TracingConfig: {Mode: !If [XRayCond, Active, PassThrough]}
+      Environment:
+        Variables:
+          MODELS_BUCKET: !Ref BucketModelos
+          DATA_BUCKET: !Ref BucketDatos
+          TABLA: !Ref TablaHistorial
+          HORAS_DATOS: "24"
+          MIN_VENTANAS: !Ref MinVentanasReales
+
+  MlopsEvaluar:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fogguard-mlops-evaluar
+      Description: "MLOps 2/4: precisión, recall, F1 y matriz de confusión; solo sigue si mejora"
+      Runtime: python3.12
+      Handler: app.handler
+      Code: lambdas/mlops_evaluar/
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 120
+      MemorySize: 1024
+      Layers: !If [UsarCapaSklearnCond, [!Ref CapaSklearn], !Ref AWS::NoValue]
+      TracingConfig: {Mode: !If [XRayCond, Active, PassThrough]}
+      Environment:
+        Variables:
+          MODELS_BUCKET: !Ref BucketModelos
+          TABLA: !Ref TablaHistorial
+
+  MlopsDesplegar:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fogguard-mlops-desplegar
+      Description: "MLOps 3/4: copia el SVM a actual.json y lo manda al fog local por Device Shadow"
+      Runtime: python3.12
+      Handler: app.handler
+      Code: lambdas/mlops_desplegar/
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 60
+      MemorySize: 128
+      TracingConfig: {Mode: !If [XRayCond, Active, PassThrough]}
+      Environment:
+        Variables:
+          MODELS_BUCKET: !Ref BucketModelos
+          TABLA: !Ref TablaHistorial
+          THING: !Ref ThingFogA
+
+  MlopsAvisar:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fogguard-mlops-avisar
+      Description: "MLOps 4/4: avisa por SNS cuando hay un SVM nuevo en el fog o si el ciclo falla"
+      Runtime: python3.12
+      Handler: app.handler
+      Code: lambdas/mlops_avisar/
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 30
+      MemorySize: 128
+      TracingConfig: {Mode: !If [XRayCond, Active, PassThrough]}
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref TemaAlertas
+          TABLA: !Ref TablaHistorial
+
+  # API HTTP con autorizador JWT de Cognito
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: fogguard-api
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: !If
+          - UsarCloudFrontCond
+          - [!Sub "https://${BucketWeb}.s3.${AWS::Region}.amazonaws.com", !Sub "https://${Distribucion.DomainName}"]
+          - [!Sub "https://${BucketWeb}.s3.${AWS::Region}.amazonaws.com"]
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [authorization, content-type]
+        MaxAge: 600
+
+  AutorizadorJwt:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref Api
+      Name: cognito-jwt
+      AuthorizerType: JWT
+      IdentitySource: [$request.header.Authorization]
+      JwtConfiguration:
+        Audience: [!Ref ClienteCognito]
+        Issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${GrupoUsuarios}
+
+  IntegracionApi:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt FuncionApi.Arn
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 29000
+
+  RutaEstado:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: GET /estado
+      Target: !Sub integrations/${IntegracionApi}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AutorizadorJwt
+
+  RutaUltimas:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: GET /zonas/{zona}/ultimas
+      Target: !Sub integrations/${IntegracionApi}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AutorizadorJwt
+
+  RutaEventos:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: GET /eventos
+      Target: !Sub integrations/${IntegracionApi}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AutorizadorJwt
+
+  RutaHistorico:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: GET /historico
+      Target: !Sub integrations/${IntegracionApi}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AutorizadorJwt
+
+  RutaMetricas:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: GET /metricas
+      Target: !Sub integrations/${IntegracionApi}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AutorizadorJwt
+
+  RutaDemo:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: GET /demo
+      Target: !Sub integrations/${IntegracionApi}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AutorizadorJwt
+
+  RutaDemoAccion:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: POST /demo/{accion}
+      Target: !Sub integrations/${IntegracionApi}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref AutorizadorJwt
+
+  EtapaApi:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 20
+
+  PermisoApiGateway:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref FuncionApi
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*
+
+  # Cognito y CloudFront opcional
+  GrupoUsuarios:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: fogguard-usuarios
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+        InviteMessageTemplate:
+          EmailSubject: "FogGuard: tu acceso al dashboard"
+          EmailMessage: !Sub >-
+            Hola. Tu usuario de FogGuard es {username} y tu contraseña temporal es {####} .
+            Entra en https://${BucketWeb}.s3.${AWS::Region}.amazonaws.com/index.html y cámbiala en el primer inicio de sesión.
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireUppercase: true
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - {Name: verified_email, Priority: 1}
+
+  ClienteCognito:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: fogguard-dashboard
+      UserPoolId: !Ref GrupoUsuarios
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [implicit]
+      AllowedOAuthScopes: [openid, email]
+      SupportedIdentityProviders: [COGNITO]
+      # URL exacta del dashboard en S3; las de CloudFront solo si se activa
+      CallbackURLs: !If
+        - UsarCloudFrontCond
+        - - !Sub https://${BucketWeb}.s3.${AWS::Region}.amazonaws.com/index.html
+          - !Sub https://${Distribucion.DomainName}/
+          - !Sub https://${Distribucion.DomainName}/index.html
+        - - !Sub https://${BucketWeb}.s3.${AWS::Region}.amazonaws.com/index.html
+      LogoutURLs: !If
+        - UsarCloudFrontCond
+        - - !Sub https://${BucketWeb}.s3.${AWS::Region}.amazonaws.com/index.html
+          - !Sub https://${Distribucion.DomainName}/
+          - !Sub https://${Distribucion.DomainName}/index.html
+        - - !Sub https://${BucketWeb}.s3.${AWS::Region}.amazonaws.com/index.html
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      TokenValidityUnits: {IdToken: minutes, AccessToken: minutes}
+
+  DominioCognito:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref GrupoUsuarios
+      Domain: !Sub fogguard-${AWS::AccountId}
+
+  # Opcional y sin OAC, porque Learner Lab niega cloudfront:CreateOriginAccessControl
+  Distribucion:
+    Type: AWS::CloudFront::Distribution
+    Condition: UsarCloudFrontCond
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: FogGuard dashboard
+        DefaultRootObject: index.html
+        HttpVersion: http2
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: web
+            DomainName: !Sub ${BucketWeb}.s3.${AWS::Region}.amazonaws.com
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: web
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad   # Administrada: CachingDisabled
+
+  # Orquestación: reentreno periódico con Step Functions y reporte diario con EventBridge
+  MaquinaMlops:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: fogguard-mlops
+      RoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+      TracingConfiguration: {Enabled: !If [XRayCond, true, false]}
+      DefinitionSubstitutions:
+        FuncionEntrenar: !GetAtt MlopsEntrenar.Arn
+        FuncionEvaluar: !GetAtt MlopsEvaluar.Arn
+        FuncionDesplegar: !GetAtt MlopsDesplegar.Arn
+        FuncionAvisar: !GetAtt MlopsAvisar.Arn
+      Definition:
+        Comment: >-
+          FogGuard MLOps del SVM de tráfico: entrenar → evaluar → desplegar en el fog local → avisar.
+          Sin datos suficientes termina sin error y espera a la próxima ejecución.
+        StartAt: Entrenar
+        States:
+          Entrenar:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters: {FunctionName: "${FuncionEntrenar}", Payload: {accion: entrenar, entrada.$: "$"}}
+            OutputPath: $.Payload
+            Retry:
+              - {ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException, Lambda.TooManyRequestsException], IntervalSeconds: 2, MaxAttempts: 4, BackoffRate: 2}
+            Catch:
+              - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: AvisarDescartado}
+            Next: HayDatos
+          HayDatos:
+            Type: Choice
+            Choices:
+              - {Variable: $.entrenado, BooleanEquals: true, Next: Evaluar}
+            Default: SinDatos
+          SinDatos:
+            Type: Succeed
+            Comment: Faltan ventanas reales; se registra en DynamoDB y se reintenta en la próxima ejecución
+          Evaluar:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters: {FunctionName: "${FuncionEvaluar}", Payload: {accion: evaluar, entrada.$: "$"}}
+            OutputPath: $.Payload
+            Retry:
+              - {ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException, Lambda.TooManyRequestsException], IntervalSeconds: 2, MaxAttempts: 4, BackoffRate: 2}
+            Catch:
+              - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: AvisarDescartado}
+            Next: EsMejor
+          EsMejor:
+            Type: Choice
+            Choices:
+              - {Variable: $.mejor, BooleanEquals: true, Next: Desplegar}
+            Default: AvisarDescartado
+          Desplegar:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters: {FunctionName: "${FuncionDesplegar}", Payload: {accion: desplegar, entrada.$: "$"}}
+            OutputPath: $.Payload
+            Retry:
+              - {ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException, Lambda.TooManyRequestsException], IntervalSeconds: 2, MaxAttempts: 4, BackoffRate: 2}
+            Catch:
+              - {ErrorEquals: [States.ALL], ResultPath: $.error, Next: AvisarDescartado}
+            Next: AvisarOk
+          AvisarOk:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters: {FunctionName: "${FuncionAvisar}", Payload: {accion: avisar_ok, entrada.$: "$"}}
+            OutputPath: $.Payload
+            Retry:
+              - {ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException, Lambda.TooManyRequestsException], IntervalSeconds: 2, MaxAttempts: 4, BackoffRate: 2}
+            End: true
+          AvisarDescartado:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters: {FunctionName: "${FuncionAvisar}", Payload: {accion: avisar_descartado, entrada.$: "$"}}
+            OutputPath: $.Payload
+            Retry:
+              - {ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException, Lambda.TooManyRequestsException], IntervalSeconds: 2, MaxAttempts: 4, BackoffRate: 2}
+            End: true
+
+  ReglaMlopsSemanal:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: fogguard-mlops-semanal
+      Description: Reentrena el SVM de tráfico (parámetro FrecuenciaReentreno; demo cada hora)
+      ScheduleExpression: !Ref FrecuenciaReentreno
+      State: ENABLED
+      Targets:
+        - Id: maquina-mlops
+          Arn: !Ref MaquinaMlops
+          RoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/LabRole
+          Input: "{}"
+
+  ReglaReporteDiario:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: fogguard-reporte-diario
+      Description: Reporte diario a las 13:00 UTC (08:00 en Lima)
+      ScheduleExpression: cron(0 13 * * ? *)
+      State: ENABLED
+      Targets:
+        - Id: reporte-diario
+          Arn: !GetAtt ReporteDiario.Arn
+
+  PermisoEventosReporte:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ReporteDiario
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ReglaReporteDiario.Arn
+
+  # Vigilancia: alarmas y presupuesto
+  AlarmaDlq:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: fogguard-dlq-con-mensajes
+      AlarmDescription: Hay mensajes en la DLQ de fogguard-lecturas (procesa_lecturas falla).
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt ColaLecturasDlq.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TemaAlertas]
+
+  AlarmaErroresProcesa:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: fogguard-procesa-lecturas-errores
+      AlarmDescription: La Lambda procesa_lecturas tuvo errores en los últimos 5 minutos.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ProcesaLecturas}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TemaAlertas]
+
+  # El fog publica su latido cada minuto por IoT Core (regla fogguard_metricas); sin datos = caído
+  AlarmaFogSinReportar:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MetricasIotCond
+    Properties:
+      AlarmName: fogguard-fog-sin-reportar
+      AlarmDescription: El fog local dejó de reportar su latido hace 2 minutos (laptop apagada o sin internet).
+      Namespace: FogGuard
+      MetricName: Heartbeat
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref TemaAlertas]
+      OKActions: [!Ref TemaAlertas]
+
+  DashboardCloudWatch:
+    Type: AWS::CloudWatch::Dashboard
+    Condition: CrearMonitorCwCond
+    Properties:
+      DashboardName: FogGuard
+      DashboardBody: !Sub
+        - |
+          {"widgets": [
+            {"type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+             "properties": {"markdown": "**FogGuard**: fog local (namespace FogGuard, vía IoT Core), Lambdas, API Gateway, IoT Core y SQS"}},
+            {"type": "alarm", "x": 0, "y": 1, "width": 24, "height": 2,
+             "properties": {"title": "Alarmas", "alarms": [
+               "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:fogguard-fog-sin-reportar",
+               "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:fogguard-dlq-con-mensajes",
+               "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:fogguard-procesa-lecturas-errores"]}},
+            {"type": "metric", "x": 0, "y": 3, "width": 8, "height": 6,
+             "properties": {"title": "Latido del fog local (1 por minuto)", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+               "metrics": [["FogGuard", "Heartbeat"]]}},
+            {"type": "metric", "x": 8, "y": 3, "width": 8, "height": 6,
+             "properties": {"title": "Latencia de la alerta local (ms)", "region": "${AWS::Region}", "stat": "Average", "period": 60,
+               "metrics": [["FogGuard", "LatenciaAlertaLocalMs"]]}},
+            {"type": "metric", "x": 16, "y": 3, "width": 8, "height": 6,
+             "properties": {"title": "Datos válidos tras la limpieza (%)", "region": "${AWS::Region}", "stat": "Average", "period": 60,
+               "metrics": [["FogGuard", "DatosValidosPct"]]}},
+            {"type": "metric", "x": 0, "y": 9, "width": 8, "height": 6,
+             "properties": {"title": "Mensajes por minuto", "region": "${AWS::Region}", "stat": "Average", "period": 60,
+               "metrics": [["FogGuard", "MensajesPorMinuto"]]}},
+            {"type": "metric", "x": 8, "y": 9, "width": 8, "height": 6,
+             "properties": {"title": "CPU y RAM de la laptop (%)", "region": "${AWS::Region}", "stat": "Average", "period": 60,
+               "metrics": [["FogGuard", "CpuPct"], ["FogGuard", "RamPct"]]}},
+            {"type": "metric", "x": 16, "y": 9, "width": 8, "height": 6,
+             "properties": {"title": "Cola del buffer offline", "region": "${AWS::Region}", "stat": "Maximum", "period": 60,
+               "metrics": [["FogGuard", "ColaBuffer"]]}},
+            {"type": "metric", "x": 0, "y": 15, "width": 12, "height": 6,
+             "properties": {"title": "Lambdas: invocaciones y errores", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+               "metrics": [["AWS/Lambda", "Invocations", "FunctionName", "fogguard-procesa-lecturas"], ["...", "fogguard-api"],
+                           ["...", "fogguard-reporte-diario"], ["...", "fogguard-decision-nube"], ["...", "fogguard-mlops-entrenar"], ["...", "fogguard-mlops-evaluar"],
+                           ["AWS/Lambda", "Errors", "FunctionName", "fogguard-procesa-lecturas"], ["...", "fogguard-api"]]}},
+            {"type": "metric", "x": 12, "y": 15, "width": 12, "height": 6,
+             "properties": {"title": "API Gateway: peticiones y latencia", "region": "${AWS::Region}", "period": 300,
+               "metrics": [["AWS/ApiGateway", "Count", "ApiId", "${ApiId}", {"stat": "Sum"}],
+                           ["AWS/ApiGateway", "Latency", "ApiId", "${ApiId}", {"stat": "Average", "yAxis": "right"}]]}},
+            {"type": "metric", "x": 0, "y": 21, "width": 12, "height": 6,
+             "properties": {"title": "IoT Core: mensajes y reglas", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+               "metrics": [["AWS/IoT", "PublishIn.Success", "Protocol", "MQTT"],
+                           ["AWS/IoT", "TopicMatch", "RuleName", "fogguard_resumenes"], ["...", "fogguard_eventos"],
+                           ["...", "fogguard_alertas_criticas"], ["...", "fogguard_respuestas"], ["...", "fogguard_trafico"],
+                           ["...", "fogguard_metricas"], ["...", "fogguard_decision"]]}},
+            {"type": "metric", "x": 0, "y": 27, "width": 12, "height": 6,
+             "properties": {"title": "Fog local vs. nube (ms)", "region": "${AWS::Region}", "stat": "Average", "period": 60,
+               "metrics": [["FogGuard", "LatenciaEsp32Ms"], ["FogGuard", "LatenciaNubeMs"], ["FogGuard", "LatenciaAlertaLocalMs"]]}},
+            {"type": "metric", "x": 12, "y": 27, "width": 12, "height": 6,
+             "properties": {"title": "Ventanas de tráfico anómalo (SVM) por minuto", "region": "${AWS::Region}", "stat": "Sum", "period": 60,
+               "metrics": [["FogGuard", "TraficoAnomalo"]]}},
+            {"type": "metric", "x": 12, "y": 21, "width": 12, "height": 6,
+             "properties": {"title": "SQS: lecturas y DLQ", "region": "${AWS::Region}", "period": 300,
+               "metrics": [["AWS/SQS", "NumberOfMessagesSent", "QueueName", "${Cola}", {"stat": "Sum"}],
+                           ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${Cola}", {"stat": "Maximum"}],
+                           ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${Dlq}", {"stat": "Maximum"}]]}}
+          ]}
+        - ApiId: !Ref Api
+          Cola: !GetAtt ColaLecturas.QueueName
+          Dlq: !GetAtt ColaLecturasDlq.QueueName
+
+  Presupuesto:
+    Type: AWS::Budgets::Budget
+    Condition: CrearBudgetCond
+    Properties:
+      Budget:
+        BudgetName: fogguard-mensual
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref LimiteBudgetUSD, Unit: USD}
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref EmailAlertas}
+
+Outputs:
+  FogAIp:
+    Condition: CrearEc2Cond
+    Description: Elastic IP del nodo fog-a (plan B)
+    Value: !Ref EipFogA
+  FogBIp:
+    Condition: CrearEc2Cond
+    Description: Elastic IP del nodo fog-b (plan B)
+    Value: !Ref EipFogB
+  FogAInstancia:
+    Condition: CrearEc2Cond
+    Value: !Ref FogA
+  FogBInstancia:
+    Condition: CrearEc2Cond
+    Value: !Ref FogB
+  SimuladorInstancia:
+    Condition: CrearEc2Cond
+    Value: !Ref Simulador
+  Ec2PlanB:
+    Value: !Ref CrearEc2
+  FrecuenciaReentreno:
+    Value: !Ref FrecuenciaReentreno
+  ConfigBucket:
+    Value: !Ref BucketConfig
+  ModelsBucket:
+    Value: !Ref BucketModelos
+  DataBucket:
+    Value: !Ref BucketDatos
+  WebBucket:
+    Value: !Ref BucketWeb
+  ApiUrl:
+    Value: !GetAtt Api.ApiEndpoint
+  UserPoolId:
+    Value: !Ref GrupoUsuarios
+  ClientId:
+    Value: !Ref ClienteCognito
+  CognitoDomain:
+    Value: !Sub https://${DominioCognito}.auth.${AWS::Region}.amazoncognito.com
+  DashboardUrl:
+    Description: URL del dashboard (endpoint HTTPS REST de S3, con index.html)
+    Value: !Sub https://${BucketWeb}.s3.${AWS::Region}.amazonaws.com/index.html
+  DashboardCloudFrontUrl:
+    Condition: UsarCloudFrontCond
+    Description: URL del dashboard por CloudFront (solo con UsarCloudFront=true)
+    Value: !Sub https://${Distribucion.DomainName}/index.html
+  DistributionId:
+    Condition: UsarCloudFrontCond
+    Value: !Ref Distribucion
+  XRayActivo:
+    Value: !Ref ActivarXRay
+  CloudFrontActivo:
+    Value: !Ref UsarCloudFront
+  TopicArn:
+    Value: !Ref TemaAlertas
+  StateMachineArn:
+    Value: !Ref MaquinaMlops
+  TablaHistorial:
+    Value: !Ref TablaHistorial
+  ModoReglasIot:
+    Value: !Ref ModoReglasIot
+  CapaSklearnActiva:
+    Value: !Ref UsarCapaSklearn
+  MonitorCwActivo:
+    Value: !Ref CrearMonitorCw
+  MapeoSqs:
+    Value: !Ref OrigenSqsProcesa

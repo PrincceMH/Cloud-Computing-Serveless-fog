@@ -1,0 +1,45 @@
+# Rol fog: Mosquitto y servicio fog; fog.env, passwd y certs/ los genera fog/arrancar.sh
+name: fogguard
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.1.4-alpine
+    restart: unless-stopped
+    ports:
+      - "8883:8883"          # Solo TLS hacia afuera; el 1883 queda dentro de la red de Docker
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/acl:/mosquitto/config/acl:ro
+      - ./mosquitto/passwd:/mosquitto/config/passwd:ro
+      - ./certs/mqtt:/mosquitto/certs:ro
+      - mosquitto-data:/mosquitto/data
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  fog_service:
+    build: ./fog_service
+    restart: unless-stopped
+    depends_on:
+      - mosquitto
+    env_file: fog.env
+    environment:
+      MQTT_LOCAL_HOST: mosquitto
+      MQTT_LOCAL_PORT: "1883"
+      MQTT_LOCAL_USER: fog
+      AWS_CERT_DIR: /certs/aws
+      DATA_DIR: /data
+    ports:
+      - "8080:8080"
+    volumes:
+      - fog-data:/data
+      - ./certs/aws:/certs/aws:ro
+      # Solo para el respaldo del failover: apagar y encender el contenedor mosquitto
+      - /var/run/docker.sock:/var/run/docker.sock
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+volumes:
+  mosquitto-data:
+  fog-data:

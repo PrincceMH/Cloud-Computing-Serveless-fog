@@ -1,0 +1,19 @@
+# Rol simulador: estaciones simuladas por TLS hacia las Elastic IP de los fog
+name: fogguard-sim
+
+services:
+  simulador:
+    build: ./simulador
+    restart: unless-stopped
+    env_file: fog.env
+    environment:
+      MQTT_PORT: "8883"
+      MQTT_TLS: "1"
+      MQTT_CA: /certs/mqtt/ca.crt
+      MQTT_USER: estacion
+      ESTACIONES: "sim-valle-1:valle:A,sim-altura-1:altura:B"
+    volumes:
+      - ./certs/mqtt/ca.crt:/certs/mqtt/ca.crt:ro
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}

@@ -1,0 +1,7 @@
+# Capa de Lambda fogguard-sklearn: deploy.sh la construye con wheels de Linux para Python 3.12
+# Deben coincidir con fog/fog_service/requirements.txt (lo comprueba cloud/tests/test_mlops.py)
+scikit-learn==1.7.2
+numpy==2.2.6
+scipy==1.16.3
+joblib==1.6.0
+threadpoolctl==3.8.0

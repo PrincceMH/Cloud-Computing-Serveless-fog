@@ -1,0 +1,18 @@
+# Rol pasarela: puente HiveMQ → fog-a/fog-b por TLS con el usuario estacion
+name: fogguard-pasarela
+
+services:
+  puente:
+    build: ./puente
+    restart: unless-stopped
+    env_file: fog.env
+    environment:
+      MQTT_PORT: "8883"
+      MQTT_TLS: "1"
+      MQTT_CA: /certs/mqtt/ca.crt
+      MQTT_USER: estacion
+    volumes:
+      - ./certs/mqtt/ca.crt:/certs/mqtt/ca.crt:ro
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}

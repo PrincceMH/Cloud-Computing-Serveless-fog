@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; connect-src https:; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <title>FogGuard · Monitoreo agrícola del fundo</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --plano: #0b0b0b;
+      --superficie: #191919;
+      --superficie-2: #222222;
+      --tinta: #efefef;
+      --tinta-2: #9c9c9c;
+      --rejilla: #303030;
+      --eje: #474747;
+      --borde: rgba(255, 255, 255, 0.10);
+      --serie-valle: #338ced;   /* slot categórico 1 */
+      --serie-altura: #e76624;  /* slot categórico 2 */
+      --acento: #338ced;
+      --estado-ok: #0aac23;
+      --estado-advertencia: #fbb315;
+      --estado-critica: #dc3c3d;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--plano); color: var(--tinta); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding: 14px 24px; background: var(--superficie); border-bottom: 1px solid var(--borde); }
+    header h1 { font-size: 18px; margin: 0; }
+    header .espacio { flex: 1; }
+    .sub { color: var(--tinta-2); font-size: 13px; }
+    main { max-width: 1200px; margin: 0 auto; padding: 20px 24px 48px; display: grid; gap: 20px; }
+    section { background: var(--superficie); border: 1px solid var(--borde); border-radius: 10px; padding: 16px 18px; }
+    section > h2 { font-size: 17px; margin: 0 0 2px; }
+    .nota { color: var(--tinta-2); font-size: 13px; margin: 0 0 14px; }
+    button { font: inherit; color: var(--tinta); background: var(--superficie-2); border: 1px solid var(--eje); border-radius: 8px; padding: 8px 16px; cursor: pointer; }
+    button:hover { background: var(--rejilla); }
+    button:disabled { opacity: .55; cursor: progress; }
+    button.principal { border-color: var(--estado-advertencia); font-weight: 600; font-size: 16px; padding: 10px 20px; }
+    #aviso { display: none; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--estado-critica); }
+    #aviso.visible { display: block; }
+    .rejilla { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+    .dos { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+    .tarjeta { background: var(--superficie-2); border: 1px solid var(--borde); border-radius: 10px; padding: 14px 16px; }
+    .tarjeta h3 { margin: 0; font-size: 16px; }
+    .cabecera { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+    .muestra { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+    .cifras { display: flex; gap: 24px; margin: 4px 0 10px; flex-wrap: wrap; }
+    .cifra .valor { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .cifra .valor.sin-datos-txt { font-size: 18px; font-weight: 400; }
+    .cifra .unidad { font-size: 15px; color: var(--tinta-2); margin-left: 2px; }
+    .cifra .rotulo { color: var(--tinta-2); font-size: 12px; }
+    .sin-datos-txt { color: var(--tinta-2); font-style: italic; }
+    .nivel { display: inline-flex; align-items: center; gap: 4px; padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+    .nivel.critica { background: var(--estado-critica); color: #fff; }
+    .nivel.advertencia { background: var(--estado-advertencia); color: #0b0b0b; }
+    .nivel.ok { background: var(--estado-ok); color: #fff; }
+    .nivel.sin-datos { background: var(--rejilla); color: var(--tinta); }
+    .nivel.en-curso { background: var(--superficie); color: var(--tinta); border: 1px solid var(--acento); }
+    .actuadores { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+    .actuador { text-align: center; padding: 6px 4px; border-radius: 8px; border: 1px solid var(--eje); font-size: 12px; color: var(--tinta-2); }
+    .actuador .icono { display: block; font-size: 20px; line-height: 1.3; }
+    .actuador.on { color: var(--tinta); border-color: var(--estado-advertencia); }
+    .actuador.on.critica { border-color: var(--estado-critica); }
+    .actuador.on.ok { border-color: var(--estado-ok); }
+    .detalles { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 13px; margin: 0; }
+    .detalles dt { color: var(--tinta-2); }
+    .detalles dd { margin: 0; font-variant-numeric: tabular-nums; }
+    .lienzo { position: relative; height: 240px; }
+    .lienzo.bajo { height: 150px; }
+    .frase { font-size: 17px; margin: 6px 0 10px; }
+    .saltos { list-style: none; padding: 0; margin: 0; font-size: 13px; display: grid; gap: 4px; }
+    .saltos li { display: flex; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--rejilla); padding: 3px 0; }
+    .saltos .ms { font-variant-numeric: tabular-nums; }
+    .resultado { margin-top: 12px; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--eje); }
+    .resultado.si { border-color: var(--estado-ok); }
+    .resultado.no { border-color: var(--estado-critica); }
+    .resultado p { margin: 0 0 6px; }
+    .alertas { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+    .alertas li { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+    .alertas .hora { color: var(--tinta-2); font-size: 13px; min-width: 70px; font-variant-numeric: tabular-nums; }
+    .vacio { color: var(--tinta-2); font-style: italic; margin: 0; }
+    details > summary { cursor: pointer; font-weight: 600; font-size: 16px; }
+    details[open] > summary { margin-bottom: 12px; }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--rejilla); }
+    td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    h4 { margin: 14px 0 6px; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>FogGuard · Monitoreo agrícola del fundo</h1>
+    <span class="espacio"></span>
+    <span class="sub" id="actualizado" aria-live="polite">Conectando…</span>
+    <span class="sub" id="usuario"></span>
+    <button id="salir" type="button">Cerrar sesión</button>
+  </header>
+  <main>
+    <div id="aviso" role="alert"></div>
+
+    <section aria-labelledby="t1">
+      <h2 id="t1">1. Estado del fundo</h2>
+      <p class="nota">ESP32 → fog local (laptop, red WiFi) → AWS IoT Core → nube.</p>
+      <div class="rejilla" id="estadoFundo"></div>
+    </section>
+
+    <section aria-labelledby="t2">
+      <h2 id="t2">2. Sectores del fundo</h2>
+      <p class="nota">Los actuadores los decide el fog local en milisegundos, aunque no haya internet.</p>
+      <div class="rejilla" id="sectores"></div>
+    </section>
+
+    <section aria-labelledby="t3">
+      <h2 id="t3">3. Fog local vs. nube</h2>
+      <p class="nota">Cuánto tarda la decisión de los actuadores si la toma el fog local o si la toma una Lambda en AWS (promedio de los últimos 5 min).</p>
+      <div class="dos">
+        <div>
+          <p class="frase" id="fraseLatencia">sin datos</p>
+          <div class="lienzo bajo"><canvas id="graficoLatencia" role="img" aria-label="Tiempo de respuesta en milisegundos: fog local y nube"></canvas></div>
+        </div>
+        <div>
+          <h4>Cómo viajan los datos (última muestra por la nube)</h4>
+          <ul class="saltos" id="saltos"><li class="vacio">sin datos</li></ul>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="t4">
+      <h2 id="t4">4. Seguridad de la red (SVM)</h2>
+      <p class="nota">Un SVM en el fog local revisa cada 5 s el tráfico del broker (mensajes, tamaños, conexiones). La nube lo reentrena sola y le envía la versión nueva.</p>
+      <div class="dos">
+        <div class="tarjeta" id="svmEstado"></div>
+        <div class="tarjeta">
+          <h3>Probar la detección</h3>
+          <p class="sub">El fog lanza ~30 s de tráfico anómalo contra su propio broker (inundación, mensajes gigantes o malformados y ráfaga de conexiones). Los sensores no se tocan.</p>
+          <button class="principal" id="botonTrafico" type="button">Simular tráfico anómalo</button>
+          <div id="resultadoTrafico"></div>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="t5">
+      <h2 id="t5">5. Últimas alertas</h2>
+      <ul class="alertas" id="alertas"><li class="vacio">sin datos</li></ul>
+    </section>
+
+    <section aria-labelledby="t6">
+      <h2 id="t6">6. Temperatura y humedad</h2>
+      <p class="nota">Promedio por minuto de cada sector (hora de Lima).</p>
+      <div class="dos">
+        <div><h4>Temperatura (°C)</h4><div class="lienzo"><canvas id="graficoTemp" role="img" aria-label="Temperatura media por sector en °C"></canvas></div></div>
+        <div><h4>Humedad (%)</h4><div class="lienzo"><canvas id="graficoHum" role="img" aria-label="Humedad media por sector en %"></canvas></div></div>
+      </div>
+    </section>
+
+    <section>
+      <details id="tecnico">
+        <summary>Detalles técnicos</summary>
+        <div class="dos">
+          <div><h4>Fog local</h4><div id="tecFog"><p class="vacio">sin datos</p></div></div>
+          <div><h4>Alarmas de CloudWatch</h4><div id="tecAlarmas"><p class="vacio">sin datos</p></div></div>
+        </div>
+        <h4>Reentrenamiento del SVM (MLOps)</h4>
+        <div id="tecModelos"><p class="vacio">sin datos</p></div>
+        <h4>Nube: última hora en CloudWatch</h4>
+        <div id="tecNube"><p class="vacio">Se consulta al abrir esta sección.</p></div>
+      </details>
+    </section>
+  </main>
+  <script src="config.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

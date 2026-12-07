@@ -1,0 +1,11 @@
+# Servicio fog: control total de fogguard/#
+user fog
+topic readwrite fogguard/#
+
+# Estaciones: publican lecturas y estado; reciben comandos y alertas
+user estacion
+topic write fogguard/lecturas/#
+topic write fogguard/estado/#
+topic read fogguard/cmd/#
+topic read fogguard/alertas/local/#
+topic readwrite fogguard/sim/#

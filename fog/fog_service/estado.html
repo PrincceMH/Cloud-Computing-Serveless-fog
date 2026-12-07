@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FogGuard · fog local</title>
+<style>
+  body { margin: 0; font: 16px/1.45 system-ui, "Segoe UI", sans-serif; background: #111418; color: #e8eaed; }
+  header { padding: 16px 24px; background: #1b1f24; border-bottom: 1px solid #2c3137; }
+  h1 { margin: 0; font-size: 20px; } .sub { color: #9aa0a6; font-size: 14px; }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; padding: 20px 24px; }
+  section { background: #1b1f24; border: 1px solid #2c3137; border-radius: 10px; padding: 14px 16px; }
+  h2 { margin: 0 0 8px; font-size: 15px; color: #9aa0a6; font-weight: 600; }
+  .grande { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .ok { color: #5bb974; } .mal { color: #f28b82; } .aviso { color: #fdd663; }
+  ul { margin: 0; padding-left: 18px; } li { margin: 3px 0; }
+  .act { display: inline-block; margin: 3px 6px 3px 0; padding: 3px 10px; border-radius: 999px; border: 1px solid #3c4043; }
+  .act.on { border-color: #f28b82; color: #f28b82; font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>FogGuard · nodo fog local</h1>
+  <div class="sub">Esta página la sirve el propio fog: funciona aunque no haya internet. Se actualiza cada 2 s.</div>
+</header>
+<main>
+  <section><h2>Conexiones</h2><div id="conexiones">cargando…</div></section>
+  <section><h2>Sectores</h2><div id="zonas">sin datos</div></section>
+  <section><h2>Actuadores (decididos aquí)</h2><div id="actuadores">sin datos</div></section>
+  <section><h2>Seguridad de la red (SVM)</h2><div id="svm">sin datos</div></section>
+  <section><h2>Latencia</h2><div id="latencia">sin datos</div></section>
+  <section><h2>Alertas recientes</h2><div id="alertas">sin alertas</div></section>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const esc = (t) => String(t ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+  const si = (v, a, b) => v ? `<span class="ok">${a}</span>` : `<span class="mal">${b}</span>`;
+  const ms = (v) => v === null || v === undefined ? "sin datos" : `${v} ms`;
+  async function refrescar() {
+    let s;
+    try { s = await (await fetch("/health", {cache: "no-store"})).json(); }
+    catch (e) { $("conexiones").innerHTML = '<span class="mal">el fog no responde</span>'; return; }
+    $("conexiones").innerHTML = `<ul>
+      <li>Broker MQTT local: ${si(s.ok, "conectado", "sin conexión")}</li>
+      <li>AWS IoT Core: ${si(s.aws_conectado, "conectado", s.aws_habilitado ? "sin internet (todo sigue aquí)" : "deshabilitado")}</li>
+      <li>Pendientes en el buffer: <b>${s.cola}</b></li>
+      <li>Nodo ${esc(s.nodo)} · código ${esc(s.codigo)}</li></ul>`;
+    const zonas = Object.entries(s.zonas || {});
+    $("zonas").innerHTML = zonas.length ? zonas.map(([z, u]) => `<div><b>${esc(z)}</b>:
+      <span class="grande">${u.temp ?? "–"}</span> °C · ${u.hum ?? "–"} % · llama ${u.llama ? '<span class="mal">sí</span>' : "no"}
+      <div class="sub">${esc(u.estacion)} · ${esc(u.ts)}</div></div>`).join("") : "sin datos";
+    const act = zonas.map(([, u]) => u.actuadores).find(Boolean);
+    $("actuadores").innerHTML = act ? ["rociadores", "ventilacion", "deshumidificador"].map((k) =>
+      `<span class="act ${act[k] ? "on" : ""}">${k} ${act[k] ? "encendido" : "apagado"}</span>`).join("") : "sin datos";
+    const t = s.trafico, m = s.svm;
+    $("svm").innerHTML = t ? `<div class="grande ${t.anomalo ? "mal" : "ok"}">${t.anomalo ? "ANÓMALO" : "normal"}</div>
+      <div class="sub">puntaje ${t.puntaje ?? "sin datos"} · ${t.anomalas_min} ventanas anómalas en el último minuto</div>
+      <div class="sub">modelo ${esc(m?.version)} · ${esc(m?.entrenado ?? "")}</div>
+      ${s.simulacion ? '<div class="aviso">simulación de tráfico anómalo en curso…</div>' : ""}
+      ${s.ultima_simulacion ? `<div class="sub">${esc(s.ultima_simulacion.detalle)}</div>` : ""}` : "sin datos";
+    const c = s.comparacion || {};
+    $("latencia").innerHTML = `<ul><li>ESP32 → fog → ESP32: <b>${ms(c.fog_ms)}</b></li>
+      <li>Decisión del fog: ${ms(c.fog_decision_ms)}</li>
+      <li>Fog → nube → fog: ${ms(c.nube_ida_vuelta_ms)}</li></ul>`;
+    const al = (s.alertas_recientes || []).slice().reverse();
+    $("alertas").innerHTML = al.length ? "<ul>" + al.map((a) =>
+      `<li class="${a.nivel === "critica" ? "mal" : "aviso"}">${esc(a.ts)} · ${esc(a.mensaje)} (${a.latencia_ms} ms)</li>`).join("") + "</ul>" : "sin alertas";
+  }
+  refrescar();
+  setInterval(refrescar, 2000);
+</script>
+</body>
+</html>

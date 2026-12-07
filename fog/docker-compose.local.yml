@@ -1,0 +1,51 @@
+# Prueba local sin TLS ni AWS; la fuente es el perfil sim o el perfil hivemq (ESP32 real)
+name: fogguard-local
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.1.4-alpine
+    volumes:
+      - ./mosquitto/mosquitto.local.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/acl:/mosquitto/config/acl:ro
+      - ./local/passwd:/mosquitto/config/passwd:ro
+
+  fog_service:
+    build: ./fog_service
+    depends_on: [mosquitto]
+    env_file: local/local.env
+    environment:
+      NODE_ID: fog-local
+      AWS_DESHABILITADO: "1"
+      MQTT_LOCAL_HOST: mosquitto
+      MQTT_LOCAL_USER: fog
+      DATA_DIR: /data
+    ports:
+      - "${PUERTO_HTTP:-8080}:8080"
+
+  simulador:
+    profiles: ["sim"]
+    build: ./simulador
+    depends_on: [mosquitto]
+    env_file: local/local.env
+    environment:
+      FOG_A_HOST: mosquitto
+      FOG_B_HOST: mosquitto
+      MQTT_PORT: "1883"
+      MQTT_TLS: "0"
+      MQTT_USER: estacion
+
+  puente:
+    profiles: ["hivemq"]
+    build: ./puente
+    depends_on: [mosquitto]
+    env_file: local/local.env
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_PORT: "1883"
+      MQTT_USER: estacion
+      HIVEMQ_HOST: ${HIVEMQ_HOST:-broker.hivemq.com}
+      HIVEMQ_PORT: ${HIVEMQ_PORT:-1883}
+      HIVEMQ_TOPICO: ${HIVEMQ_TOPICO:-unsa/meral/fog/datos}
+      HIVEMQ_TOPICO_COMANDOS: ${HIVEMQ_TOPICO_COMANDOS:-unsa/meral/fog/comandos}
+      ENVIAR_COMANDOS: ${ENVIAR_COMANDOS:-1}
+      ZONA_LLAMA: ${ZONA_LLAMA:-valle}
